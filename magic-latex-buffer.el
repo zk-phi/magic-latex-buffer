@@ -219,11 +219,15 @@ for correct inline-math recognition. Also make the quote ' be considered a delim
   "Return an overlay at point, whose property PROP is VAL. If
 some overlays satisfy the condition, overlay with the highest
 priority is returned. If there's no such overlays, return nil."
-  (cl-some (lambda (ov) (when (equal (overlay-get ov prop) val) ov))
-           (sort (overlays-at point)
-                 (lambda (a b) (let ((pa (overlay-get a 'priority))
-                                     (pb (overlay-get b 'priority)))
-                                 (or (null pb) (and pa (>= pa pb))))))))
+  (let (best best-prio)
+    (dolist (ov (overlays-at point))
+      (when (equal (overlay-get ov prop) val)
+        (let ((prio (overlay-get ov 'priority)))
+          (when (or (null best)
+                    (and prio (or (null best-prio) (> prio best-prio))))
+            (setq best ov
+                  best-prio prio)))))
+    best))
 
 (defun ml/column-at-eol ()
   (save-excursion (end-of-line) (current-column)))
@@ -237,6 +241,7 @@ priority is returned. If there's no such overlays, return nil."
   "Skip forward this comment or verbish environment. Return
 non-nil iff the cursor is moved."
   (when (and (not (eobp))             ; return non-nil only when moved
+             (> (point) (point-min))
              (memq (get-text-property (point) 'face)
                    magic-latex-ignored-properties)
              (memq (get-text-property (1- (point)) 'face)
@@ -273,18 +278,21 @@ BOUND, BACKWARD, and POINT-SAFE have the meanings documented by
                     (re-search-backward regex bound t)
                   (re-search-forward regex bound t)))
           (when found
-            (setq valid
-                  (save-match-data
-                    (save-excursion
-                      (goto-char (match-beginning 0))
-                      (and
-                       (not
-                        (and point-safe
-                             (< (point) ml/jit-point)
-                             (< ml/jit-point (match-end 0))))
-                       (ml/unescaped-p (point))
-                       (not
-                        (ml/skip-comments-and-verbs backward)))))))
+            (let ((beg (match-beginning 0)))
+              (setq valid
+                    (and
+                     (not
+                      (and point-safe
+                           (< beg ml/jit-point)
+                           (< ml/jit-point (match-end 0))))
+                     (ml/unescaped-p beg)
+                     (not
+                      (and (< beg (point-max))
+                           (> beg (point-min))
+                           (memq (get-text-property beg 'face)
+                                 magic-latex-ignored-properties)
+                           (memq (get-text-property (1- beg) 'face)
+                                 magic-latex-ignored-properties)))))))
           (and found (not valid))))
     valid))
 
@@ -333,6 +341,29 @@ examples:
            (t
             t)))))
 
+(defun ml/read-args-noerror (&optional option args)
+  "Like `ml/read-args', but return (t . MATCH-DATA) or nil on failure."
+  (let ((ok t)
+        res)
+    (while (and ok option (looking-at " *\\["))
+      (unless (ignore-errors (ml/skip-blocks 0))
+        (setq ok nil)))
+    (when (and ok args)
+      (let ((i 0))
+        (while (and ok (< i args))
+          (if (not (looking-at " *{"))
+              (setq ok nil)
+            (push (match-end 0) res)
+            (if (ignore-errors (ml/skip-blocks 0 nil nil t))
+                (push (1- (point)) res)
+              (setq ok nil)))
+          (setq i (1+ i)))))
+    (when ok
+      (when args
+        (setq res (nreverse res))
+        (set-match-data res))
+      (cons t res))))
+
 (defun ml/read-args (&optional option args)
   "Look forward something like \"[OPT]{ARG0}...{ARGn}}\" and
 set (match-string k) to K-th ARG. this function does not moves
@@ -347,7 +378,7 @@ the point."
         (push (match-end 0) res)
         (ml/skip-blocks 0 nil nil t)
         (push (1- (point)) res))
-      (setq res (reverse res))
+      (setq res (nreverse res))
       (set-match-data res)
       res)))
 
@@ -358,22 +389,34 @@ the point."
 \"REGEX[OPT]{ARG1}...{ARGn}\" and moves the cursor just after the
 NAME. (match-string 0) will be NAME and (match-string k) will be
 K-th ARG if succeeded."
-  `(lambda (&optional limit)
-     (ignore-errors
-       (ml/search-command ,regex ,option ,args ,point-safe limit))))
+  (lambda (&optional limit)
+    (ml/search-command-noerror regex option args point-safe limit)))
+
+(defun ml/search-command-noerror (regex &optional option args point-safe limit)
+  "Like `ml/search-command', but return nil on failure instead of signaling."
+  (let ((pos (point))
+        found)
+    (while (and (not found)
+                (ml/search-regexp-noerror regex limit nil point-safe))
+      (let ((beg (match-beginning 0))
+            (end (match-end 0)))
+        (if (and (not option) (not args))
+            (progn
+              (setq found (list beg end))
+              (set-match-data found))
+          (let ((parsed (save-excursion (ml/read-args-noerror option args))))
+            (when parsed
+              (setq found (cons beg (cons end (cdr parsed))))
+              (set-match-data found))))))
+    (if found
+        found
+      (goto-char pos)
+      nil)))
 
 (defun ml/search-command (regex &optional option args point-safe limit)
   "(Internal function for `ml/command-matcher')"
-  (ml/safe-excursion
-   (ml/search-regexp regex limit nil point-safe)
-   (let ((beg (match-beginning 0))
-         (end (match-end 0)))
-     (condition-case nil
-         (let* ((args (save-excursion (ml/read-args option args)))
-                (res (cons beg (cons end args))))
-           (set-match-data res)
-           res)
-       (error (ml/search-command regex option args point-safe limit))))))
+  (or (ml/search-command-noerror regex option args point-safe limit)
+      (signal 'search-failed (list regex))))
 
 (defconst ml/keywords-1
   (let ((headings
@@ -495,30 +538,41 @@ K-th ARG if succeeded."
 the cursor just after the NAME. (match-string 0) will be
 NAME, (match-string 1) will be BODY, and (match-string (1+ k))
 will be K-th ARG if succeeded."
-  `(lambda (&optional limit)
-     (ignore-errors
-       (ml/search-block ,regex ,option ,args ,point-safe limit))))
+  (lambda (&optional limit)
+    (ml/search-block-noerror regex option args point-safe limit)))
+
+(defun ml/search-block-noerror (regex &optional option args point-safe limit)
+  "Like `ml/search-block', but return nil on failure instead of signaling."
+  (let ((pos (point))
+        found)
+    (while (and (not found)
+                (ml/search-regexp-noerror regex limit nil point-safe))
+      (let ((command-beg (match-beginning 0))
+            (command-end (match-end 0)))
+        (save-excursion
+          (let ((parsed (if (or option args)
+                            (ml/read-args-noerror option args)
+                          '(t))))
+            (when parsed
+              (let* ((content-beg (point))
+                     (content-end (if (ignore-errors (ml/skip-blocks 1 t))
+                                      (point)
+                                    (point-max)))
+                     (res (cons command-beg
+                                (cons command-end
+                                      (cons content-beg
+                                            (cons content-end (cdr parsed)))))))
+                (set-match-data res)
+                (setq found res)))))))
+    (if found
+        found
+      (goto-char pos)
+      nil)))
 
 (defun ml/search-block (regex &optional option args point-safe limit)
   "(Internal function for `ml/block-matcher')"
-  (ml/safe-excursion
-   (ml/search-regexp regex limit nil point-safe)
-   (let ((command-beg (match-beginning 0))
-         (command-end (match-end 0)))
-     (condition-case nil
-         (save-excursion
-           (let* ((res (ml/read-args option args))
-                  (content-beg (point))
-                  (content-end (condition-case nil
-                                   (progn (ml/skip-blocks 1 t) (point))
-                                 (error (1+ (buffer-size))))))
-             (setq res (cons command-beg
-                             (cons command-end
-                                   (cons content-beg
-                                         (cons content-end res)))))
-             (set-match-data res)
-             res))
-       (error (ml/search-block regex option args point-safe limit))))))
+  (or (ml/search-block-noerror regex option args point-safe limit)
+      (signal 'search-failed (list regex))))
 
 (defconst ml/block-faces
   '(("tiny" . ml/tiny)
@@ -556,15 +610,17 @@ will be K-th ARG if succeeded."
                           "\\>")
                   nil nil))
         (color (ml/block-matcher "\\\\color" nil 1)))
-    `((,command . (cdr (assoc (buffer-substring-no-properties
-                               (1+ (match-beginning 0)) (match-end 0))
-                              ml/block-faces)))
-      (,color . (cdr (assoc (match-string 2) ml/block-colors)))))
+    `((,command . ,(lambda ()
+                     (cdr (assoc (buffer-substring-no-properties
+                                  (1+ (match-beginning 0)) (match-end 0))
+                                 ml/block-faces))))
+      (,color . ,(lambda ()
+                   (cdr (assoc (match-string 2) ml/block-colors))))))
   "An alist of (MATCHER . FACE). MATCHER is a function that takes
 an argument, limit of the search, and does a forward search like
 `search-forward-regexp' then sets match-data as needed. FACE is
-*a sexp* which evaluates to a face. (match-string 1) will be
-propertized with the face.")
+either a zero-argument function or a sexp which evaluates to a
+face. (match-string 1) will be propertized with the face.")
 
 (defun ml/make-block-overlay (command-beg command-end content-beg content-end &rest props)
   "Make a pair of overlays, a content overlay and a command
@@ -596,10 +652,13 @@ BEG END."
     (ml/remove-block-overlays (point) end)
     (dolist (command ml/block-commands)
       (save-excursion
-        (while (funcall (car command) end)
-          (ml/make-block-overlay (match-beginning 0) (match-end 0)
-                                 (match-beginning 1) (match-end 1)
-                                 'face (eval (cdr command))))))))
+        (let ((face-spec (cdr command)))
+          (while (funcall (car command) end)
+            (ml/make-block-overlay (match-beginning 0) (match-end 0)
+                                   (match-beginning 1) (match-end 1)
+                                   'face (if (functionp face-spec)
+                                             (funcall face-spec)
+                                           (eval face-spec)))))))))
 
 ;; + block aligner
 
@@ -628,13 +687,12 @@ overlay(s)."
             ovs)
         (goto-char content-beg)
         (forward-line 1)
-        (while (<= (point-at-eol) content-end)
-          (cond ((ignore-errors
-                   (ml/search-regexp "{\\|\\\\begin\\_>" (min content-end (point-at-eol))))
+        (while (<= (line-end-position) content-end)
+          (cond ((ml/search-regexp-noerror "{\\|\\\\begin\\_>" (min content-end (line-end-position)))
                  (let* ((block-end (condition-case nil
                                        (save-excursion (ml/skip-blocks 1) (point))
                                      (error (point-max))))
-                        (bols (list (point-at-bol)))
+                        (bols (list (line-beginning-position)))
                         (width (ml/column-at-eol))
                         (indentation (ml/column-at-indentation)))
                    (while (progn
@@ -1095,16 +1153,20 @@ regexps.  The built-in rules render the same in this order."
 
 (defun ml/apply-symbol (symbol)
   "Create a pretty overlay for the current SYMBOL match."
-  (let* ((old-overlay
-          (ml/overlay-at (match-beginning 0) 'category 'ml/ov-pretty))
+  (let* ((beg (match-beginning 0))
+         (end (match-end 0))
+         (old-overlay
+          (ml/overlay-at beg 'category 'ml/ov-pretty))
          (priority-base
           (and old-overlay (or (overlay-get old-overlay 'priority) 1)))
          (old-display (and old-overlay (overlay-get old-overlay 'display))))
     (unless (stringp old-display)
-      (ml/make-pretty-overlay
-       (match-beginning 0) (match-end 0)
-       'priority (when old-overlay (1+ priority-base))
-       'display (propertize (eval (cdr symbol)) 'display old-display)))))
+      (let* ((expr (cdr symbol))
+             (display (if (stringp expr) expr (eval expr))))
+        (ml/make-pretty-overlay
+         beg end
+         'priority (when old-overlay (1+ priority-base))
+         'display (propertize display 'display old-display))))))
 
 (defun ml/prettify-symbols (beg end)
   "Create symbol overlays between BEG and END."
@@ -1118,15 +1180,21 @@ regexps.  The built-in rules render the same in this order."
                (gethash (match-string-no-properties 1) (nth 2 segment))
              (nth 2 segment))))))))
 
+(defun ml/delete-overlay (ov &rest _)
+  "Delete overlay OV when its covered text is modified."
+  (delete-overlay ov))
+
+(defconst ml/pretty-overlay-hooks (list #'ml/delete-overlay)
+  "Modification hooks shared by overlays created with `ml/make-pretty-overlay'.")
+
 (defun ml/make-pretty-overlay (from to &rest props)
   "Make an overlay from FROM to TO, that has PROPS as its
 properties. The overlay is removed as soon as the text between
 FROM and TO is modified."
-  (let* ((ov (make-overlay from to))
-         (hooks (list `(lambda (&rest _) (delete-overlay ,ov)))))
+  (let ((ov (make-overlay from to)))
     (overlay-put ov 'category 'ml/ov-pretty)
-    (overlay-put ov 'modification-hooks hooks)
-    (overlay-put ov 'insert-in-front-hooks hooks)
+    (overlay-put ov 'modification-hooks ml/pretty-overlay-hooks)
+    (overlay-put ov 'insert-in-front-hooks ml/pretty-overlay-hooks)
     (while props
       (overlay-put ov (car props) (cadr props))
       (setq props (cddr props)))
@@ -1137,31 +1205,42 @@ FROM and TO is modified."
 between BEG and END."
   (remove-overlays beg end 'category 'ml/ov-pretty))
 
+(defun ml/search-suscript-noerror (point-safe limit)
+  "Like `ml/search-suscript', but return nil on failure instead of signaling."
+  (let ((pos (point))
+        found)
+    (while (and (not found)
+                (ml/search-regexp-noerror
+                 ;; 1( _^ delims ) 2(  character   |   \  (       command-name          )  | 3( { )  )
+                 "\\([_^][ \t]*\\)\\([^ \t\n\\{}]\\|\\\\\\(?:[a-zA-Z@]+\\**\\|[^ \t\n]\\)\\|\\({\\)\\)"
+                 limit nil point-safe))
+      (let ((delim-beg (match-beginning 1))
+            (delim-end (match-end 1))
+            (body-beg (match-beginning 2))
+            (body-end (match-end 2))
+            (brace-beg (match-beginning 3)))
+        (if (not brace-beg)
+            (let ((res (list delim-beg delim-end body-beg body-end)))
+              (goto-char delim-end)
+              (set-match-data res)
+              (setq found res))
+          (when (ignore-errors (ml/skip-blocks 1 nil nil t))
+            (let ((res (list delim-beg delim-end body-beg (point))))
+              (goto-char delim-end)
+              (set-match-data res)
+              (setq found res))))))
+    (if found
+        found
+      (goto-char pos)
+      nil)))
+
 (defun ml/search-suscript (point-safe limit)
   "Search forward something like \"^{BODY}\" or \"_{BODY}\" and
 set (match-string 0) to \"_\" or \"^\", (match-string 1) to
 \"{BODY}\". when POINT-SAFE is non-nil, the point must not be in
 the command name."
-  (ml/safe-excursion
-   (ml/search-regexp
-    ;; 1( _^ delims ) 2(  character   |   \  (       command-name          )  | 3( { )  )
-    "\\([_^][ \t]*\\)\\([^ \t\n\\{}]\\|\\\\\\(?:[a-zA-Z@]+\\**\\|[^ \t\n]\\)\\|\\({\\)\\)"
-    limit nil point-safe)
-   (let ((delim-beg (match-beginning 1))
-         (delim-end (match-end 1))
-         (body-beg (match-beginning 2))
-         (body-end (match-end 2))
-         (brace-beg (match-beginning 3)))
-     (condition-case nil
-         (let* ((brace-end (when brace-beg
-                             (ml/skip-blocks 1 nil nil t)
-                             (point)))
-                (res (list delim-beg delim-end body-beg
-                           (or brace-end body-end))))
-           (goto-char delim-end)
-           (set-match-data res)
-           res)
-       (error (ml/search-suscript point-safe limit))))))
+  (or (ml/search-suscript-noerror point-safe limit)
+      (signal 'search-failed (list "suscript"))))
 
 (defun ml/jit-prettifier (beg end)
   (goto-char beg)
@@ -1169,7 +1248,7 @@ the command name."
   ;; prettify suscripts
   (when magic-latex-enable-suscript
     (save-excursion
-      (while (ignore-errors (ml/search-suscript t end))
+      (while (ml/search-suscript-noerror t end)
         (let* ((body-beg (match-beginning 1))
                (body-end (match-end 1))
                (delim-beg (match-beginning 0))
@@ -1200,10 +1279,12 @@ the command name."
 ;; + activate
 
 (defun ml/post-command-function ()
-  (let ((ov (ml/overlay-at (point) 'category 'ml/ov-pretty))
-        (message-log-max nil)) ; do not to insert to *Messages* buffer
-    (when (and ov magic-latex-enable-minibuffer-echo)
-      (message (buffer-substring-no-properties (overlay-start ov) (overlay-end ov))))))
+  (when magic-latex-enable-minibuffer-echo
+    (let ((ov (ml/overlay-at (point) 'category 'ml/ov-pretty))
+          (message-log-max nil)) ; do not insert to *Messages* buffer
+      (when ov
+        (message "%s" (buffer-substring-no-properties
+                       (overlay-start ov) (overlay-end ov)))))))
 
 ;;;###autoload
 (define-minor-mode magic-latex-buffer
