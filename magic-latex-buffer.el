@@ -1052,10 +1052,11 @@ expressions.")
 
 (defvar ml/symbol-plan-cache nil
   "Cached segmented search plan for `ml/symbols'.
-A plan is a list of search segments where each segments are
-either (exact COMBINED-REGEX DISPLAY-TABLE) or (regexp REGEX
-DISPLAY-STRING). DISPLAY-TABLE is a hash table that maps the
-command matched by the first group to its symbol.")
+A plan is a list of search segments where each segment is either
+`(exact COMBINED-REGEX DISPLAY-TABLE)' or `(regexp REGEX TARGET)'.
+DISPLAY-TABLE maps the group-1 match to a TARGET, which may be a
+display string, a zero-argument function, or a `(REGEXP . EXPR)'
+rule.")
 
 (defvar ml/symbol-plan-source nil
   "Snapshot of `ml/symbols' used to build `ml/symbol-plan-cache'.")
@@ -1116,26 +1117,123 @@ PREFIX is passed to `ml/exact-symbol-source'."
       (flush-exact-run))
     (nreverse plan)))
 
+(defun ml/expand-command-names (pattern)
+  "Expand nested `\\(...\\)' / `\\(?:...\\)' groups in PATTERN.
+Returns a list of `[[:alpha:]@]+' strings, or nil if PATTERN uses
+other regexp syntax or expands to an empty name."
+  (cond ((string-match-p "\\`[[:alpha:]@]+\\'" pattern) (list pattern))
+        ((string-match
+          "\\\\(\\(?:\\?:\\)?\\(\\(?:[[:alpha:]@]\\|\\\\|\\)*\\)\\\\)\\(\\?\\)?"
+          pattern)
+         (let ((pre (substring pattern 0 (match-beginning 0)))
+               (post (substring pattern (match-end 0)))
+               (branches (append (and (match-end 2) '(""))
+                                 (split-string (match-string 1 pattern) "\\\\|"))))
+           (cl-loop for branch in branches
+                    for expanded = (ml/expand-command-names (concat pre branch post))
+                    unless expanded return nil
+                    append expanded)))))
+
+(defun ml/expand-command-sources (symbol &optional prefix)
+  "Return list of literal \\COMMAND strings matched by SYMBOL, or nil.
+When PREFIX is non-nil, the regexp must start with PREFIX."
+  (let ((regex (and (string-prefix-p (or prefix "") (car symbol))
+                    (substring (car symbol) (length prefix)))))
+    (when (and regex
+               (string-prefix-p "\\\\" regex)
+               (string-suffix-p "\\>" regex)
+               (> (length regex) 4))
+      (let ((names (ml/expand-command-names (substring regex 2 -2))))
+        (when names
+          (mapcar (lambda (name) (concat "\\" name)) names))))))
+
+(defun ml/precompute-symbol-display (symbol)
+  "Evaluate constant built-in SYMBOL display expression once."
+  (let ((expr (cdr symbol)))
+    (if (stringp expr) expr (eval expr))))
+
+(defconst ml/default-decomposed-regexps
+  '(("~\\|\\\\\\(?:[,;\s]\\|\\(?:hs\\(?:pace\\|kip\\)\\|q?quad\\)\\>\\)"
+     ("\\hspace" "\\hskip" "\\quad" "\\qquad")
+     ("~" "\\," "\\;" "\\ "))
+    ;; Keep \\ in its own segment so a rejected escaped \\ at a partial-region
+    ;; boundary cannot consume the leading backslash of \% or \$.
+    ("\\\\\\(?:newline\\>\\|\\\\\\)" ("\\newline") nil)
+    ("\\\\\\$" nil ("\\$"))
+    ("\\\\%" nil ("\\%"))
+    ("\\\\#" nil ("\\#"))
+    ("\\\\_" nil ("\\_"))
+    ("&" nil ("&"))
+    ("\\\\\\(?:{\\|lbrace\\>\\)" ("\\lbrace") ("\\{"))
+    ("\\\\\\(?:}\\|rbrace\\>\\)" ("\\rbrace") ("\\}"))
+    ("\\\\|" nil ("\\|"))
+    ("\\\\\\(?:double\\[\\|lBrack\\>\\)" ("\\lBrack") ("\\double["))
+    ("\\\\\\(?:double\\]\\|rBrack\\>\\)" ("\\rBrack") ("\\double]")))
+  "Built-in regexps split into `(REGEXP EXACT-WORDS LITERALS)'.")
+
+(defun ml/default-accent-segment ()
+  "Build a single combined search-plan segment for built-in `ml/accents'."
+  (let ((table (make-hash-table :test #'equal))
+        (names (list "mathbb")))
+    (puthash "mathbb"
+             (lambda ()
+               (let ((ch (char-after (match-beginning 2))))
+                 (compose-chars ch '(cc cl -96 0) ch)))
+             table)
+    (dolist (spec '((("vec") 60 ?→) (("tilde" "~") 60 ?~) (("bar" "=") 60 ?-)
+                    (("dot" ".") 60 ?・) (("hat" "^") 45 ?^) (("acute" "'") 45 ?')
+                    (("\"" "H" "ddot") 45 ?\") (("grave" "`") 30 ?`)
+                    (("check") 60 ?v) (("breve") 60 ?⌣) (("r") 60 ?o)))
+      (let* ((rule (list 'cc 'Bc 0 (nth 1 spec)))
+             (accent (nth 2 spec))
+             (fn (lambda ()
+                   (compose-chars (char-after (match-beginning 2)) rule accent))))
+        (dolist (name (car spec))
+          (puthash name fn table)
+          (push name names))))
+    (list 'exact
+          (concat "\\\\" (regexp-opt (nreverse names) t) "{\\([^}]\\)}")
+          table)))
+
 (defun ml/build-default-symbol-plan ()
   "Build a compact search plan for the built-in symbol table.
-Unlike `ml/build-ordered-symbol-plan', this searches every negated
-symbol, then every unique exact command, before the remaining
-regexps.  The built-in rules render the same in this order."
-  (let ((counts (ml/exact-symbol-counts))
-        not-exacts not-regexps exacts regexps)
-    (dolist (symbol ml/symbols)
-      (let ((source (ml/exact-symbol-source symbol)))
-        (cond ((ml/exact-symbol-source symbol ml/not-symbol-prefix)
-               (push symbol not-exacts))
-              ((string-prefix-p ml/not-symbol-prefix (car symbol))
-               (push (list 'regexp (car symbol) symbol) not-regexps))
-              ((and source (= 1 (gethash source counts)))
-               (push symbol exacts))
-              (t
-               (push (list 'regexp (car symbol) symbol) regexps)))))
-    `(,(ml/exact-symbol-segment (nreverse not-exacts) ml/not-symbol-prefix)
-      ,@(nreverse not-regexps)
-      ,(ml/exact-symbol-segment (nreverse exacts))
+Unlike `ml/build-ordered-symbol-plan', this batches negated
+commands, word-boundary commands, literal symbols, and built-in
+accents into compact combined segments.  The built-in rules
+render the same in this order."
+  (let ((not-table (make-hash-table :test #'equal))
+        (word-table (make-hash-table :test #'equal))
+        (lit-table (make-hash-table :test #'equal))
+        (accent-regexps (mapcar #'car ml/accents))
+        not-sources word-sources lit-sources regexps)
+    (cl-flet ((add-all (sources disp table acc)
+                (dolist (src sources acc)
+                  (unless (gethash src table)
+                    (puthash src disp table)
+                    (push src acc)))))
+      (dolist (symbol ml/symbols)
+        (let* ((rx (car symbol))
+               (not-cmds (ml/expand-command-sources symbol ml/not-symbol-prefix))
+               (word-cmds (unless not-cmds (ml/expand-command-sources symbol)))
+               (decomp (unless (or not-cmds word-cmds)
+                         (assoc rx ml/default-decomposed-regexps))))
+          (cond
+           ((or not-cmds word-cmds decomp)
+            (let ((disp (ml/precompute-symbol-display symbol)))
+              (cond
+               (not-cmds (setq not-sources (add-all not-cmds disp not-table not-sources)))
+               (word-cmds (setq word-sources (add-all word-cmds disp word-table word-sources)))
+               (t (setq word-sources (add-all (nth 1 decomp) disp word-table word-sources)
+                        lit-sources (add-all (nth 2 decomp) disp lit-table lit-sources))))))
+           ((member rx accent-regexps) nil)
+           (t (push (list 'regexp rx symbol) regexps))))))
+    `(,(list 'exact
+             (concat ml/not-symbol-prefix (regexp-opt (nreverse not-sources) t) "\\>")
+             not-table)
+      ,(list 'exact (concat (regexp-opt (nreverse word-sources) t) "\\>") word-table)
+      ,(list 'regexp "\\\\\\\\" "⏎")
+      ,(list 'exact (regexp-opt (nreverse lit-sources) t) lit-table)
+      ,(ml/default-accent-segment)
       ,@(nreverse regexps))))
 
 (defun ml/build-symbol-plan ()
@@ -1147,12 +1245,15 @@ regexps.  The built-in rules render the same in this order."
 (defun ml/symbol-plan ()
   "Return a cached search plan corresponding to `ml/symbols'."
   (unless (equal ml/symbol-plan-source ml/symbols)
-    (setq ml/symbol-plan-source (ml/copy-symbols ml/symbols)
-          ml/symbol-plan-cache (ml/build-symbol-plan)))
+    (let ((plan (ml/build-symbol-plan)))
+      (setq ml/symbol-plan-cache plan
+            ml/symbol-plan-source (ml/copy-symbols ml/symbols))))
   ml/symbol-plan-cache)
 
 (defun ml/apply-symbol (symbol)
-  "Create a pretty overlay for the current SYMBOL match."
+  "Create a pretty overlay for the current SYMBOL match.
+SYMBOL may be a precomputed display string, a zero-argument
+function returning a display string, or a `(REGEXP . EXPR)' rule."
   (let* ((beg (match-beginning 0))
          (end (match-end 0))
          (old-overlay
@@ -1161,8 +1262,11 @@ regexps.  The built-in rules render the same in this order."
           (and old-overlay (or (overlay-get old-overlay 'priority) 1)))
          (old-display (and old-overlay (overlay-get old-overlay 'display))))
     (unless (stringp old-display)
-      (let* ((expr (cdr symbol))
-             (display (if (stringp expr) expr (eval expr))))
+      (let ((display
+             (cond ((stringp symbol) symbol)
+                   ((functionp symbol) (funcall symbol))
+                   (t (let ((expr (cdr symbol)))
+                        (if (stringp expr) expr (eval expr)))))))
         (ml/make-pretty-overlay
          beg end
          'priority (when old-overlay (1+ priority-base))
