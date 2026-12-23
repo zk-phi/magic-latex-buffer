@@ -187,25 +187,145 @@
                   (< (cadr left) (cadr right)))))))))
 
 (ert-deftest ml-test/symbol-plan-preserves-every-rule ()
-  (let ((rules
-         (apply
-          #'+
-          (mapcar
-           (lambda (segment)
-             (if (eq 'exact (car segment))
-                 (hash-table-count (nth 2 segment))
-               1))
-           (ml/build-symbol-plan)))))
-    (should (= (length ml/symbols) rules))
-    (should (< (length (ml/build-symbol-plan)) (length ml/symbols)))))
+  (let* ((ordered (ml/build-ordered-symbol-plan))
+         (ordered-rules
+          (apply
+           #'+
+           (mapcar
+            (lambda (segment)
+              (if (eq 'exact (car segment))
+                  (hash-table-count (nth 2 segment))
+                1))
+            ordered)))
+         (default-plan (ml/build-symbol-plan)))
+    (should (= (length ml/symbols) ordered-rules))
+    (should (< (length ordered) (length ml/symbols)))
+    (should (< (length default-plan) 10))))
 
 (ert-deftest ml-test/symbol-plan-specializes-only-built-in-table ()
   (let ((plan (ml/build-symbol-plan)))
-    (should (= 2 (cl-count 'exact plan :key #'car)))
+    (should (= 4 (cl-count 'exact plan :key #'car)))
     (should (eq 'exact (car (car plan)))))
   (let* ((ml/symbols (append ml/symbols '(("\\\\foo\\>" . "F"))))
          (plan (ml/build-symbol-plan)))
     (should (eq 'regexp (car (car plan))))))
+
+(ert-deftest ml-test/default-symbol-plan-matches-reference-on-all-batched-rules ()
+  (let ((content
+         (concat
+          ;; Negated alternations
+          "$\\not\\le \\not\\leq \\not\\ge \\not\\geq \\not\\bowtie \\not\\Join$\n"
+          ;; Decoration commands
+          "\\textmd{a} \\textrm{a} \\textsf{a} \\texttt{a} "
+          "\\mathmd{a} \\mathrm{a} \\mathsf{a} \\mathtt{a} \\verb|a|\n"
+          "\\emph{a} \\textit{a} \\textsl{a} \\mathit{a} \\mathsl{a}\n"
+          "\\bm{a} \\boldsymbol{a} \\pmb{a} \\textbf{a} \\textsc{a} \\textup{a}\n"
+          ;; Word alternations & duplicate \wp
+          "$\\le \\leq \\ge \\geq \\bowtie \\Join \\minus \\setminus "
+          "\\cup \\bigcup \\cap \\bigcap \\sqcup \\bigsqcup \\sqcap \\bigsqcap "
+          "\\uplus \\biguplus \\neg \\lnot \\wedge \\bigwedge \\vee \\bigvee "
+          "\\odot \\bigodot \\otimes \\bigotimes \\oplus \\bigoplus "
+          "\\surd \\sqrt \\wp \\epsilon \\varepsilon \\theta \\vartheta "
+          "\\pi \\varpi \\rho \\varrho \\sigma \\varsigma \\phi \\varphi$\n"
+          ;; Other word alternations
+          "\\item \\bibitem \\cite{a} \\Cite{a} \\footnote{a} \\footnotemark "
+          "\\hspace{1em} \\hskip 1em \\quad \\qquad \\newline "
+          "\\lbrace \\rbrace \\lBrack \\rBrack \\backslash \\textbackslash "
+          "\\qed \\Box \\dag \\dagger \\ddag \\ddagger\n"
+          ;; Non-word literals and backslash interactions
+          "a~b a\\,b a\\;b a\\ b a\\\\b \\$ \\% \\# \\_ a&b "
+          "\\{ \\} \\| \\double[ \\double] \\\\\\$ \\\\alpha\n"
+          ;; Remaining literal regexps
+          "\\div) \\rgroup \\texistregistered?\n"
+          ;; All 12 accent rules (including duplicate `\` syntax)
+          "$\\mathbb{R} \\vec{x} \\tilde{x} \\~{x} \\bar{x} \\={x} "
+          "\\dot{x} \\.{x} \\hat{x} \\^{x} \\acute{a} \\'{a} "
+          "\\\"{a} \\H{a} \\ddot{a} \\grave{a} \\`{a} \\check{a} \\breve{a} \\r{a}$\n")))
+    (should
+     (equal (ml-test/symbol-snapshot #'ml-test/reference-prettify-symbols content)
+            (ml-test/symbol-snapshot #'ml/prettify-symbols content)))))
+
+(ert-deftest ml-test/prettify-symbols-handles-partial-region-escaped-backslash ()
+  (with-temp-buffer
+    (insert "\\\\\\")
+    (insert "%")
+    (latex-mode)
+    (font-lock-mode 1)
+    (magic-latex-buffer 1)
+    (font-lock-ensure)
+    (remove-overlays)
+    (let ((ml/jit-point (point-max)))
+      ;; Starting at the second backslash in \\\% must still prettify \%.
+      (ml/prettify-symbols 2 (point-max))
+      (let ((ovs (cl-remove-if-not
+                  (lambda (ov) (eq (overlay-get ov 'category) 'ml/ov-pretty))
+                  (overlays-in (point-min) (point-max)))))
+        (should (= 1 (length ovs)))
+        (should (= 3 (overlay-start (car ovs))))
+        (should (= 5 (overlay-end (car ovs))))
+        (should (equal "％" (overlay-get (car ovs) 'display))))))
+  ;; Starting at the second backslash in \\\newline must still prettify \newline.
+  (with-temp-buffer
+    (insert "\\\\\\newline")
+    (latex-mode)
+    (font-lock-mode 1)
+    (magic-latex-buffer 1)
+    (font-lock-ensure)
+    (remove-overlays)
+    (let ((ml/jit-point (point-max)))
+      (ml/prettify-symbols 2 (point-max))
+      (let ((ovs (cl-remove-if-not
+                  (lambda (ov) (eq (overlay-get ov 'category) 'ml/ov-pretty))
+                  (overlays-in (point-min) (point-max)))))
+        (should (= 1 (length ovs)))
+        (should (= 3 (overlay-start (car ovs))))
+        (should (= 11 (overlay-end (car ovs))))
+        (should (equal "⏎" (overlay-get (car ovs) 'display)))))))
+
+(ert-deftest ml-test/symbol-plan-edge-cases ()
+  ;; Reject top-level \| and empty branches in command expansion.
+  (should-not (ml/expand-command-sources '("\\\\foo\\|bar\\>" . "x")))
+  (should-not (ml/expand-command-sources '("\\\\\\(?:foo\\|\\)\\>" . "x")))
+  ;; Every entry in `ml/accents' is covered by `ml/default-accent-segment'.
+  (let* ((accent-seg (ml/default-accent-segment))
+         (accent-rx (cadr accent-seg))
+         (accent-tbl (nth 2 accent-seg))
+         (accent-samples '("\\mathbb{R}" "\\vec{x}" "\\tilde{x}" "\\~{x}" "\\bar{x}"
+                           "\\={x}" "\\dot{x}" "\\.{x}" "\\hat{x}" "\\^{x}"
+                           "\\acute{a}" "\\'{a}" "\\\"{a}" "\\H{a}" "\\ddot{a}"
+                           "\\grave{a}" "\\`{a}" "\\check{a}" "\\breve{a}" "\\r{a}")))
+    (should (= (length ml/accents) 12))
+    (dolist (entry ml/accents)
+      (should (cl-some (lambda (s) (string-match-p (car entry) s)) accent-samples)))
+    (dolist (sample accent-samples)
+      (should (string-match accent-rx sample))
+      (should (functionp (gethash (match-string 1 sample) accent-tbl)))))
+  ;; `ml/jit-point' inside a combined segment match skips prettifying that match.
+  (with-temp-buffer
+    (insert "$\\alpha \\vec{x} \\%$")
+    (latex-mode)
+    (font-lock-mode 1)
+    (magic-latex-buffer 1)
+    (font-lock-ensure)
+    (remove-overlays)
+    (let ((ml/jit-point 11)) ; inside \vec{x}
+      (ml/prettify-symbols (point-min) (point-max))
+      (let ((texts (mapcar (lambda (ov)
+                             (buffer-substring-no-properties
+                              (overlay-start ov) (overlay-end ov)))
+                           (cl-remove-if-not
+                            (lambda (ov) (eq (overlay-get ov 'category) 'ml/ov-pretty))
+                            (overlays-in (point-min) (point-max))))))
+        (should (member "\\alpha" texts))
+        (should (member "\\%" texts))
+        (should-not (member "\\vec{x}" texts)))))
+  ;; A build error must not poison `ml/symbol-plan-source'.
+  (let ((ml/symbol-plan-source nil)
+        (ml/symbol-plan-cache nil))
+    (cl-letf (((symbol-function 'ml/build-symbol-plan)
+               (lambda () (error "boom"))))
+      (should-error (ml/symbol-plan))
+      (should-not ml/symbol-plan-source))))
 
 (ert-deftest ml-test/segmented-symbols-match-reference-on-generic-fixture ()
   (let ((content (with-temp-buffer
